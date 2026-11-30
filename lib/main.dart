@@ -113,7 +113,7 @@ class _ClapFinderHomeState extends State<ClapFinderHome> {
   }
 
   Future<void> _triggerVibration() async {
-    final hasVibrator = await Vibration.hasVibrator() ?? false;
+    final hasVibrator = await Vibration.hasVibrator();
     if (!hasVibrator) {
       debugPrint('El dispositivo no tiene vibrador');
       return;
