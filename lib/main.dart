@@ -1,6 +1,9 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:detect_clap_sound_flutter/detect_clap_sound_flutter.dart';
+import 'package:vibration/vibration.dart';
+import 'package:audioplayers/audioplayers.dart';
+import 'package:torch_light/torch_light.dart';
 
 void main() {
   runApp(const ClapFinderApp());
@@ -37,6 +40,10 @@ class _ClapFinderHomeState extends State<ClapFinderHome> {
   // Umbral de sensibilidad: más bajo = más sensible.
   double _sensitivity = 28000; // valor por defecto del paquete
 
+  final AudioPlayer _audioPlayer = AudioPlayer();
+
+  Timer? _torchTimer;
+
   @override
   void initState() {
     super.initState();
@@ -47,6 +54,9 @@ class _ClapFinderHomeState extends State<ClapFinderHome> {
   void dispose() {
     _clapSubscription?.cancel();
     _clapPlugin.dispose();
+    _audioPlayer.dispose();
+    _torchTimer?.cancel();
+    TorchLight.disableTorch().catchError((_) {});
     super.dispose();
   }
 
@@ -82,6 +92,9 @@ class _ClapFinderHomeState extends State<ClapFinderHome> {
       });
       // Acá después vamos a disparar vibración + sonido + linterna.
       debugPrint('¡Palmada detectada! Total: $_clapCount');
+      _triggerVibration();
+      _triggerSound();
+      _triggerTorch();
     });
 
     setState(() {
@@ -97,6 +110,43 @@ class _ClapFinderHomeState extends State<ClapFinderHome> {
     setState(() {
       _isListening = false;
     });
+  }
+
+  Future<void> _triggerVibration() async {
+    final hasVibrator = await Vibration.hasVibrator() ?? false;
+    if (!hasVibrator) {
+      debugPrint('El dispositivo no tiene vibrador');
+      return;
+    }
+    // Patrón: esperar 0ms, vibrar 500ms, esperar 200ms, vibrar 500ms
+    await Vibration.vibrate(pattern: [0, 500, 200, 500]);
+  }
+
+  Future<void> _triggerSound() async {
+    try {
+      await _audioPlayer.stop();
+      await _audioPlayer.play(AssetSource('alarm.mp3'));
+    } catch (e) {
+      debugPrint('Error al reproducir sonido: $e');
+    }
+  }
+
+  Future<void> _triggerTorch() async {
+    try {
+      await TorchLight.enableTorch();
+      _torchTimer?.cancel();
+      _torchTimer = Timer(const Duration(seconds: 5), () async {
+        try {
+          await TorchLight.disableTorch();
+        } catch (e) {
+          debugPrint('Error al apagar linterna: $e');
+        }
+      });
+    } on EnableTorchNotAvailableException {
+      debugPrint('Este dispositivo no tiene linterna disponible');
+    } catch (e) {
+      debugPrint('Error al encender linterna: $e');
+    }
   }
 
   @override
