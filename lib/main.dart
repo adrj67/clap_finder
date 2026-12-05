@@ -113,6 +113,7 @@ class _ClapFinderHomeState extends State<ClapFinderHome> {
           .listen((amp) {
         final current = amp.current;
         if (current > -10) {
+          FlutterForegroundTask.wakeUpScreen(); // ← Intento de encender pantalla
           _triggerVibration();
           _triggerSound();
           _triggerTorch();
