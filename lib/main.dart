@@ -1,124 +1,146 @@
 import 'dart:async';
-import 'package:flutter/material.dart';
-import 'package:detect_clap_sound_flutter/detect_clap_sound_flutter.dart';
-import 'package:vibration/vibration.dart';
+import 'dart:io';
+import 'dart:ui';
 import 'package:audioplayers/audioplayers.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_foreground_task/flutter_foreground_task.dart';
+import 'package:permission_handler/permission_handler.dart';
+import 'package:record/record.dart';
 import 'package:torch_light/torch_light.dart';
+import 'package:vibration/vibration.dart';
 
 void main() {
+  FlutterForegroundTask.initCommunicationPort();
   runApp(const ClapFinderApp());
 }
 
 class ClapFinderApp extends StatelessWidget {
   const ClapFinderApp({super.key});
-
   @override
   Widget build(BuildContext context) {
-    return MaterialApp(
-      title: 'Clap Finder',
-      theme: ThemeData(colorSchemeSeed: Colors.blue, useMaterial3: true),
-      home: const ClapFinderHome(),
-    );
+    return MaterialApp(home: const ClapFinderHome());
+  }
+}
+
+@pragma('vm:entry-point')
+void startCallback() {
+  if (Platform.isAndroid) {
+    DartPluginRegistrant.ensureInitialized();
+  }
+  FlutterForegroundTask.setTaskHandler(ClapTaskHandler());
+}
+
+class ClapTaskHandler extends TaskHandler {
+  @override
+  Future<void> onStart(DateTime timestamp, TaskStarter starter) async {
+    debugPrint('TaskHandler iniciado (solo mantiene el proceso vivo)');
+  }
+
+  @override
+  void onRepeatEvent(DateTime timestamp) {}
+
+  @override
+  Future<void> onDestroy(DateTime timestamp, bool isTimeout) async {
+    debugPrint('TaskHandler detenido');
   }
 }
 
 class ClapFinderHome extends StatefulWidget {
   const ClapFinderHome({super.key});
-
   @override
   State<ClapFinderHome> createState() => _ClapFinderHomeState();
 }
 
 class _ClapFinderHomeState extends State<ClapFinderHome> {
-  final DetectClapSoundFlutter _clapPlugin = DetectClapSoundFlutter();
-
-  bool _isListening = false;
-  bool _hasPermission = false;
-  StreamSubscription<int>? _clapSubscription;
-  int _clapCount = 0;
-
-  // Umbral de sensibilidad: más bajo = más sensible.
-  double _sensitivity = 28000; // valor por defecto del paquete
-
   final AudioPlayer _audioPlayer = AudioPlayer();
-
   Timer? _torchTimer;
+  bool _isListening = false;
 
-  @override
-  void initState() {
-    super.initState();
-    _checkPermission();
-  }
+  final AudioRecorder _recorder = AudioRecorder();
+  StreamSubscription<Amplitude>? _ampSub;
 
-  @override
-  void dispose() {
-    _clapSubscription?.cancel();
-    _clapPlugin.dispose();
-    _audioPlayer.dispose();
-    _torchTimer?.cancel();
-    TorchLight.disableTorch().catchError((_) {});
-    super.dispose();
-  }
-
-  Future<void> _checkPermission() async {
-    final status = await _clapPlugin.hasPermission();
-    setState(() {
-      _hasPermission = status ?? false;
-    });
-  }
-
-  Future<void> _requestPermission() async {
-    final status = await _clapPlugin.requestPermission();
-    setState(() {
-      _hasPermission = status ?? false;
-    });
-  }
-
-  Future<void> _startListening() async {
-    if (!_hasPermission) {
-      await _requestPermission();
-      if (!_hasPermission) return;
+  Future<void> _start() async {
+    // Evitar inicio repetido
+    if (await FlutterForegroundTask.isRunningService) {
+      debugPrint('El servicio ya está en ejecución, omitiendo inicio repetido');
+      setState(() => _isListening = true);
+      return;
     }
 
-    final config = DetectConfig(
-      amplitudeSpikeThreshold: _sensitivity.toInt(),
+    if (!await Permission.microphone.request().isGranted) return;
+    await Permission.notification.request();
+
+    FlutterForegroundTask.init(
+      androidNotificationOptions: AndroidNotificationOptions(
+        channelId: 'clap_finder',
+        channelName: 'Clap Finder',
+        onlyAlertOnce: true,
+      ),
+      iosNotificationOptions: const IOSNotificationOptions(
+        showNotification: false,
+        playSound: false,
+      ),
+      foregroundTaskOptions: ForegroundTaskOptions(
+        eventAction: ForegroundTaskEventAction.nothing(),
+        allowWakeLock: true,
+        autoRunOnBoot: false,
+      ),
     );
 
-    _clapPlugin.startRecording(config: config);
+    final result = await FlutterForegroundTask.startService(
+      serviceId: 1001,
+      serviceTypes: const [ForegroundServiceTypes.microphone],
+      notificationTitle: 'Clap Finder activo',
+      notificationText: 'Escuchando palmadas...',
+      callback: startCallback,
+    );
 
-    _clapSubscription = _clapPlugin.onListenDetectSound().listen((times) {
-      setState(() {
-        _clapCount += times;
+    switch (result) {
+      case ServiceRequestSuccess():
+        debugPrint('Servicio iniciado correctamente');
+      case ServiceRequestFailure(:final error):
+        debugPrint('Error al iniciar servicio: $error');
+        return;
+    }
+
+    // Grabar en el hilo principal de la UI
+    if (await _recorder.hasPermission()) {
+      await _recorder.start(
+        const RecordConfig(encoder: AudioEncoder.pcm16bits),
+        path: '${Directory.systemTemp.path}/clap_amp.pcm',
+      );
+      _ampSub = _recorder.onAmplitudeChanged(const Duration(milliseconds: 120))
+          .listen((amp) {
+        final current = amp.current;
+        if (current > -10) {
+          _triggerVibration();
+          _triggerSound();
+          _triggerTorch();
+        }
       });
-      // Acá después vamos a disparar vibración + sonido + linterna.
-      debugPrint('¡Palmada detectada! Total: $_clapCount');
+    }
+
+    setState(() => _isListening = true);
+  }
+
+  Future<void> _stop() async {
+    await _ampSub?.cancel();
+    await _recorder.stop();
+    await FlutterForegroundTask.stopService();
+    setState(() => _isListening = false);
+  }
+
+  void _onReceiveTaskData(Object data) {
+    if (data is Map && data['action'] == 'trigger_alarm') {
       _triggerVibration();
       _triggerSound();
       _triggerTorch();
-    });
-
-    setState(() {
-      _isListening = true;
-      _clapCount = 0;
-    });
-  }
-
-  Future<void> _stopListening() async {
-    await _clapSubscription?.cancel();
-    _clapSubscription = null;
-    await _clapPlugin.stopRecording();
-    setState(() {
-      _isListening = false;
-    });
+    }
   }
 
   Future<void> _triggerVibration() async {
     final hasVibrator = await Vibration.hasVibrator();
-    if (!hasVibrator) {
-      debugPrint('El dispositivo no tiene vibrador');
-      return;
-    }
-    // Patrón: esperar 0ms, vibrar 500ms, esperar 200ms, vibrar 500ms
+    if (!hasVibrator) return;
     await Vibration.vibrate(pattern: [0, 500, 200, 500]);
   }
 
@@ -138,58 +160,45 @@ class _ClapFinderHomeState extends State<ClapFinderHome> {
       _torchTimer = Timer(const Duration(seconds: 5), () async {
         try {
           await TorchLight.disableTorch();
-        } catch (e) {
-          debugPrint('Error al apagar linterna: $e');
-        }
+        } catch (_) {}
       });
     } on EnableTorchNotAvailableException {
-      debugPrint('Este dispositivo no tiene linterna disponible');
+      debugPrint('Este dispositivo no tiene linterna');
     } catch (e) {
       debugPrint('Error al encender linterna: $e');
     }
   }
 
   @override
+  void initState() {
+    super.initState();
+    FlutterForegroundTask.addTaskDataCallback(_onReceiveTaskData);
+  }
+
+  @override
+  void dispose() {
+    FlutterForegroundTask.removeTaskDataCallback(_onReceiveTaskData);
+    _audioPlayer.dispose();
+    _torchTimer?.cancel();
+    TorchLight.disableTorch().catchError((_) {});
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(title: const Text('Clap Finder')),
-      body: Padding(
-        padding: const EdgeInsets.all(24.0),
+      body: Center(
         child: Column(
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
-            Text(
-              _isListening ? 'Escuchando...' : 'Detenido',
-              style: Theme.of(context).textTheme.headlineSmall,
-            ),
-            const SizedBox(height: 8),
-            Text('Palmadas detectadas: $_clapCount'),
+            Text(_isListening ? 'Escuchando...' : 'Detenido',
+                style: Theme.of(context).textTheme.headlineSmall),
             const SizedBox(height: 32),
-            ElevatedButton.icon(
-              onPressed: _isListening ? _stopListening : _startListening,
-              icon: Icon(_isListening ? Icons.stop : Icons.mic),
-              label: Text(_isListening ? 'Detener escucha' : 'Iniciar escucha'),
+            ElevatedButton(
+              onPressed: _isListening ? _stop : _start,
+              child: Text(_isListening ? 'Detener' : 'Iniciar escucha'),
             ),
-            const SizedBox(height: 32),
-            Text('Sensibilidad: ${_sensitivity.toInt()}'),
-            Slider(
-              value: _sensitivity,
-              min: 10000,
-              max: 50000,
-              divisions: 40,
-              label: _sensitivity.toInt().toString(),
-              onChanged: _isListening
-                  ? null
-                  : (value) => setState(() => _sensitivity = value),
-            ),
-            if (!_hasPermission)
-              const Padding(
-                padding: EdgeInsets.only(top: 16),
-                child: Text(
-                  'Se necesita permiso de micrófono',
-                  style: TextStyle(color: Colors.red),
-                ),
-              ),
           ],
         ),
       ),
