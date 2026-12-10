@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 import 'dart:ui';
+
 import 'package:audioplayers/audioplayers.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_foreground_task/flutter_foreground_task.dart';
@@ -56,13 +57,17 @@ class _ClapFinderHomeState extends State<ClapFinderHome> {
   final AudioRecorder _recorder = AudioRecorder();
   Timer? _torchTimer;
   StreamSubscription<Amplitude>? _ampSub;
+
   bool _isListening = false;
   bool _alarmActive = false;
-  double _sensitivityThreshold = -5.0; // valor inicial
-  StreamSubscription? _playerCompleteSub;
+  bool _shouldListen = false;
+  double _sensitivityThreshold = -5.0;
 
   Future<void> _start() async {
     if (await FlutterForegroundTask.isRunningService) {
+      // El servicio ya estaba corriendo: solo reactivar la escucha en la UI
+      _shouldListen = true;
+      await _startAmplitudeListener();
       setState(() => _isListening = true);
       return;
     }
@@ -103,57 +108,75 @@ class _ClapFinderHomeState extends State<ClapFinderHome> {
         return;
     }
 
+    _shouldListen = true;
     await _startAmplitudeListener();
     setState(() => _isListening = true);
   }
 
   Future<void> _startAmplitudeListener() async {
     await _ampSub?.cancel();
-    if (await _recorder.hasPermission()) {
-      await _recorder.start(
-        const RecordConfig(encoder: AudioEncoder.pcm16bits),
-        path: '${Directory.systemTemp.path}/clap_amp.pcm',
-      );
-      _ampSub = _recorder
+    _ampSub = null;
+
+    if (!await _recorder.hasPermission()) return;
+
+    await _recorder.start(
+      const RecordConfig(encoder: AudioEncoder.pcm16bits),
+      path: '${Directory.systemTemp.path}/clap_amp.pcm',
+    );
+
+    _ampSub = _recorder
         .onAmplitudeChanged(const Duration(milliseconds: 120))
         .listen((amp) async {
-      final current = amp.current;
-      
-      // Si la alarma está activa, ignorar todo
+      if (!_shouldListen) return;
       if (_alarmActive) return;
-      
+
+      final current = amp.current;
       if (current > _sensitivityThreshold) {
         _alarmActive = true;
-        
-        // Disparar alarma
+
         FlutterForegroundTask.wakeUpScreen();
         _triggerVibration();
         _triggerSound();
         _triggerTorch();
-        
+
         // Pausar el recorder para que no capture el sonido de la alarma
-        // y no compita por el foco de audio
         await _recorder.pause();
-        
-        // Cooldown: esperar a que termine la alarma (10s cubre los ~9.5s del sonido)
+
+        // Cooldown: cubre la duración del sonido (~9.5s)
         await Future.delayed(const Duration(seconds: 10));
-        
-        // Reanudar el recorder y limpiar el buffer
-        await _recorder.resume();
-        await Future.delayed(const Duration(milliseconds: 300));
-        
+
+        // Reanudar solo si seguimos escuchando
+        if (_shouldListen) {
+          await _recorder.resume();
+          await Future.delayed(const Duration(milliseconds: 300));
+        }
+
         _alarmActive = false;
       }
     });
-    }
   }
 
   Future<void> _stop() async {
+    // 1. Marcar que ya no debe escuchar (el listener descarta eventos nuevos)
+    _shouldListen = false;
+    _alarmActive = false;
+
+    // 2. Cancelar la suscripción
     await _ampSub?.cancel();
     _ampSub = null;
-    await _recorder.stop();
+
+    // 3. Detener el grabador (libera el micrófono)
+    try {
+      await _recorder.stop();
+    } catch (_) {}
+
+    // 4. Detener el foreground service
     await FlutterForegroundTask.stopService();
-    setState(() => _isListening = false);
+
+    // 5. Actualizar la UI
+    if (mounted) {
+      setState(() => _isListening = false);
+    }
   }
 
   Future<void> _triggerVibration() async {
@@ -187,28 +210,14 @@ class _ClapFinderHomeState extends State<ClapFinderHome> {
     }
   }
 
-  Future<void> _reactivateDetector() async {
-    // Reiniciar el recorder para limpiar el buffer
-    await _ampSub?.cancel();
-    _ampSub = null;
-    await _recorder.stop();
-    await Future.delayed(const Duration(milliseconds: 300));
-    await _startAmplitudeListener();
-    _alarmActive = false;
-  }
-
   @override
   void initState() {
     super.initState();
-    _playerCompleteSub = _audioPlayer.onPlayerComplete.listen((_) {
-      _reactivateDetector();
-    });
-    // Configurar audioplayers para no competir por el foco de audio con la grabación
     _audioPlayer.setAudioContext(
       AudioContext(
         android: AudioContextAndroid(
-          audioFocus: AndroidAudioFocus.none, // No solicitar foco exclusivo
-          usageType: AndroidUsageType.alarm,   // Declarar como audio de alarma
+          audioFocus: AndroidAudioFocus.none,
+          usageType: AndroidUsageType.alarm,
           contentType: AndroidContentType.sonification,
         ),
         iOS: AudioContextIOS(
@@ -221,12 +230,12 @@ class _ClapFinderHomeState extends State<ClapFinderHome> {
 
   @override
   void dispose() {
+    _shouldListen = false;
     _ampSub?.cancel();
     _recorder.dispose();
     _audioPlayer.dispose();
     _torchTimer?.cancel();
     TorchLight.disableTorch().catchError((_) {});
-    _playerCompleteSub?.cancel();
     super.dispose();
   }
 
@@ -238,24 +247,29 @@ class _ClapFinderHomeState extends State<ClapFinderHome> {
         child: Column(
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
-            Text(_isListening ? 'Escuchando...' : 'Detenido',
-                style: Theme.of(context).textTheme.headlineSmall),
+            Text(
+              _isListening ? 'Escuchando...' : 'Detenido',
+              style: Theme.of(context).textTheme.headlineSmall,
+            ),
             const SizedBox(height: 32),
             ElevatedButton(
               onPressed: _isListening ? _stop : _start,
               child: Text(_isListening ? 'Detener' : 'Iniciar escucha'),
             ),
-            Text('Sensibilidad: ${_sensitivityThreshold.toStringAsFixed(0)} dBFS'),
-              Slider(
-                value: _sensitivityThreshold,
-                min: -30,
-                max: 0,
-                divisions: 30,
-                label: _sensitivityThreshold.toStringAsFixed(0),
-                onChanged: (value) {
-                  setState(() => _sensitivityThreshold = value);
-                },
-              ),
+            const SizedBox(height: 32),
+            Text(
+              'Sensibilidad: ${_sensitivityThreshold.toStringAsFixed(0)} dBFS',
+            ),
+            Slider(
+              value: _sensitivityThreshold,
+              min: -30,
+              max: 0,
+              divisions: 30,
+              label: _sensitivityThreshold.toStringAsFixed(0),
+              onChanged: (value) {
+                setState(() => _sensitivityThreshold = value);
+              },
+            ),
           ],
         ),
       ),
